@@ -1,7 +1,10 @@
-const { Plugin, ItemView, Modal, Notice, Setting } = require("obsidian");
+const { Plugin, PluginSettingTab, ItemView, Modal, Notice, Setting } = require("obsidian");
 
 const VIEW_TYPE = "questify-rpg-view";
 const XP_REWARD = 10;
+
+function xpRewardForLevel(level) { return Math.max(1, Number(level) || 1) * XP_REWARD; }
+function questXp(quest) { return Number(quest.rewardXp) || XP_REWARD; }
 
 const DEFAULT_DATA = {
   username: "Путешественник",
@@ -10,6 +13,7 @@ const DEFAULT_DATA = {
   quests: [],
   achievements: [],
   questHistory: [],
+  groupQuests: true,
   completedTotal: 0,
   lastCompletedCleanupDate: localDateKey()
 };
@@ -144,7 +148,7 @@ class QuestifyView extends ItemView {
     this.plugin = plugin;
   }
   getViewType() { return VIEW_TYPE; }
-  getDisplayText() { return "Questify RPG"; }
+  getDisplayText() { return "Questify-RPG"; }
   getIcon() { return "swords"; }
   async onOpen() { this.render(); }
   async onClose() {}
@@ -159,7 +163,7 @@ class QuestifyView extends ItemView {
 
     const header = root.createDiv({ cls: "q-header" });
     header.createDiv({ cls: "q-eyebrow", text: "YOUR PERSONAL ADVENTURE" });
-    header.createEl("h1", { text: "⚔ Questify" });
+    header.createEl("h1", { text: "⚔ Questify-RPG" });
     header.createDiv({ cls: "q-subtitle", text: "Твой прогресс — твоя история." });
 
     const profile = root.createDiv({ cls: "q-panel q-profile" });
@@ -209,6 +213,8 @@ class QuestifyView extends ItemView {
     } else {
       completed.forEach(q => this.renderQuest(doneList, q));
     }
+    const historyNote = root.createEl("button", { text: "Создать заметку истории", cls: "q-button q-secondary" });
+    historyNote.addEventListener("click", () => this.plugin.createSectionNote("История"));
 
     const achievementHeading = root.createDiv({ cls: "q-section-title" });
     achievementHeading.createSpan({ text: "🏆" });
@@ -223,6 +229,8 @@ class QuestifyView extends ItemView {
     const lockedAchievements = d.achievements.filter(a => !a.achieved);
     this.renderAchievementGroup(root, "Не полученные", lockedAchievements, "Все достижения уже получены.");
     this.renderAchievementGroup(root, "Полученные", unlockedAchievements, "Пока нет полученных достижений.");
+    const achievementsNote = root.createEl("button", { text: "Создать заметку достижений", cls: "q-button q-secondary" });
+    achievementsNote.addEventListener("click", () => this.plugin.createSectionNote("Достижения"));
 
     root.createDiv({ cls: "q-footer", text: "Прогресс сохраняется локально в Obsidian." });
   }
@@ -246,7 +254,7 @@ class QuestifyView extends ItemView {
     main.createDiv({ cls: "q-quest-title", text: q.title });
     main.createDiv({ cls: "q-quest-desc", text: q.description || "Без описания" });
     const meta = card.createDiv({ cls: "q-quest-meta" });
-    meta.createSpan({ text: `✦ ${XP_REWARD} XP` });
+    meta.createSpan({ text: `✦ ${q.rewardXp || xpRewardForLevel(levelInfo(this.plugin.data.totalXp).level)} XP` });
     meta.createSpan({ text: q.source === "library" ? "Из библиотеки" : "Пользовательский квест" });
 
     const controls = card.createDiv({ cls: "q-quest-controls" });
@@ -258,14 +266,16 @@ class QuestifyView extends ItemView {
       if (!q.completed) {
         if (!q.rewardClaimed) {
           q.rewardClaimed = true;
-          this.plugin.data.totalXp += XP_REWARD;
-          new Notice(`Квест завершён: +${XP_REWARD} XP`);
+          const reward = xpRewardForLevel(levelInfo(this.plugin.data.totalXp).level);
+          q.rewardXp = reward;
+          this.plugin.data.totalXp += reward;
+          new Notice(`Квест завершён: +${reward} XP`);
         } else {
           new Notice("Квест снова отмечен выполненным; повторный XP не начисляется.");
         }
         q.completed = true;
         q.completedAt = new Date().toISOString();
-        this.plugin.data.questHistory.push({ ...q });
+        this.plugin.data.questHistory.push({ ...q, rewardXp: q.rewardXp || XP_REWARD });
         this.plugin.data.completedTotal += 1;
       } else {
         q.completed = false;
@@ -282,8 +292,9 @@ class QuestifyView extends ItemView {
     remove.addEventListener("click", async () => {
       if (!confirm(`Удалить квест «${q.title}»?`)) return;
       if (q.rewardClaimed) {
-        this.plugin.data.totalXp = Math.max(0, this.plugin.data.totalXp - XP_REWARD);
-        new Notice(`Квест удалён: ${XP_REWARD} XP возвращено из общего опыта.`);
+        const reward = Number(q.rewardXp) || XP_REWARD;
+        this.plugin.data.totalXp = Math.max(0, this.plugin.data.totalXp - reward);
+        new Notice(`Квест удалён: ${reward} XP возвращено из общего опыта.`);
       }
       this.plugin.data.quests = this.plugin.data.quests.filter(x => x.id !== q.id);
       await this.plugin.saveProgress();
@@ -465,7 +476,11 @@ class CompletedHistoryModal extends Modal {
     contentEl.empty();
     contentEl.addClass("q-history-modal");
     contentEl.createEl("h2", { text: "История выполненных квестов" });
-    contentEl.createEl("p", { text: "Здесь собраны квесты, которые ты завершил, сгруппированные по дням." });
+    contentEl.createEl("p", { text: this.plugin.data.groupQuests
+      ? "Завершённые квесты собраны по названиям."
+      : "Здесь собраны квесты, которые ты завершил, сгруппированные по дням." });
+    contentEl.createEl("button", { text: "Создать заметку истории", cls: "q-button q-secondary" })
+      .addEventListener("click", () => this.plugin.createSectionNote("История"));
 
     const completed = this.plugin.data.questHistory
       .slice()
@@ -476,29 +491,51 @@ class CompletedHistoryModal extends Modal {
       return;
     }
 
-    const groups = new Map();
-    completed.forEach(q => {
-      const date = q.completedAt || q.createdAt || new Date().toISOString();
-      const key = this.formatDate(date);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(q);
-    });
-
-    for (const [date, quests] of groups) {
-      const day = contentEl.createDiv({ cls: "q-history-day" });
-      const heading = day.createDiv({ cls: "q-history-heading" });
-      heading.createEl("strong", { text: date });
-      heading.createSpan({ text: `Выполнено ${quests.length} ${this.plural(quests.length)} · ${quests.length * XP_REWARD} XP` });
-      const list = day.createDiv({ cls: "q-history-list" });
-      quests.forEach(q => {
-        const row = list.createDiv({ cls: "q-history-item" });
-        row.createSpan({ cls: "q-history-check", text: "✓" });
-        const copy = row.createDiv({ cls: "q-history-copy" });
-        copy.createDiv({ cls: "q-history-title", text: q.title });
-        if (q.description) copy.createDiv({ cls: "q-history-desc", text: q.description });
-        row.createSpan({ cls: "q-history-xp", text: `+${XP_REWARD} XP` });
+    if (this.plugin.data.groupQuests) {
+      const groups = new Map();
+      completed.forEach(q => {
+        const key = q.title || "Без названия";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(q);
       });
+      const grouped = contentEl.createDiv({ cls: "q-history-grouped" });
+      grouped.createEl("h3", { text: "Группировка:" });
+      for (const [title, quests] of groups) {
+        const block = grouped.createDiv({ cls: "q-history-day" });
+        const heading = block.createDiv({ cls: "q-history-heading" });
+        heading.createEl("strong", { text: `${title}: · ${quests.reduce((sum, q) => sum + questXp(q), 0)} XP всего` });
+        const list = block.createDiv({ cls: "q-history-list" });
+        quests.forEach(q => this.renderHistoryEntry(list, q, true));
+      }
+    } else {
+      const groups = new Map();
+      completed.forEach(q => {
+        const date = q.completedAt || q.createdAt || new Date().toISOString();
+        const key = this.formatDate(date);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(q);
+      });
+      for (const [date, quests] of groups) {
+        const day = contentEl.createDiv({ cls: "q-history-day" });
+        const heading = day.createDiv({ cls: "q-history-heading" });
+        heading.createEl("strong", { text: date });
+        heading.createSpan({ text: `Выполнено ${quests.length} ${this.plural(quests.length)} · ${quests.reduce((sum, q) => sum + questXp(q), 0)} XP` });
+        const list = day.createDiv({ cls: "q-history-list" });
+        quests.forEach(q => this.renderHistoryEntry(list, q, false));
+      }
     }
+  }
+  renderHistoryEntry(list, q, compact) {
+    const row = list.createDiv({ cls: "q-history-item" });
+    row.createSpan({ cls: "q-history-check", text: "✓" });
+    const copy = row.createDiv({ cls: "q-history-copy" });
+    if (!compact) copy.createDiv({ cls: "q-history-title", text: q.title });
+    const date = q.completedAt || q.createdAt;
+    const dateText = date ? this.formatDate(date) : "Дата неизвестна";
+    copy.createDiv({ cls: "q-history-desc", text: compact
+      ? `${dateText} — ${q.description || "Без описания"}`
+      : (q.description || "Без описания") });
+    if (!compact) row.createSpan({ cls: "q-history-xp", text: `+${questXp(q)} XP` });
   }
   formatDate(value) {
     const date = new Date(value);
@@ -620,7 +657,10 @@ module.exports = class QuestifyRPGPlugin extends Plugin {
     }
     // Old v3 stored unlocked achievement IDs. Those were class-era automatic badges;
     // the new system intentionally starts with user-editable achievement cards.
+    this.data.groupQuests = loaded.groupQuests !== false;
+    this.registerEvent(this.app.vault.on("modify", file => this.onSectionNoteModified(file)));
     this.registerView(VIEW_TYPE, leaf => new QuestifyView(leaf, this));
+    this.addSettingTab(new QuestifySettingTab(this.app, this));
     this.addRibbonIcon("swords", "Открыть Questify RPG", () => this.activateView());
     this.addCommand({
       id: "open-dashboard",
@@ -664,7 +704,179 @@ module.exports = class QuestifyRPGPlugin extends Plugin {
 
   async saveProgress() {
     await this.saveData(this.data);
+    await this.updateExistingSectionNotes();
+  }
+
+  getSectionNoteContent(section) {
+    const escape = value => String(value || "").replace(/[\r\n]+/g, " ").trim();
+    if (section === "История") {
+      const history = this.data.questHistory.slice().sort((a, b) =>
+        new Date(b.completedAt || b.createdAt || 0) - new Date(a.completedAt || a.createdAt || 0));
+      const groups = new Map();
+      history.forEach(q => {
+        const title = escape(q.title) || "Без названия";
+        if (!groups.has(title)) groups.set(title, []);
+        groups.get(title).push(q);
+      });
+      let body = `# История квестов\n\nИгрок: ${escape(this.data.username)}  \nУровень: ${levelInfo(this.data.totalXp).level}  \nВсего XP: ${this.data.totalXp}  \nЗавершено квестов: ${this.data.completedTotal}\n\n## Группировка:\n\n`;
+      body += groups.size ? Array.from(groups, ([title, quests]) => `### ${title}: · ${quests.reduce((sum, q) => sum + questXp(q), 0)} XP всего\n\n${quests.map(q => {
+        const date = q.completedAt ? new Date(q.completedAt).toLocaleDateString("ru-RU") : "Дата неизвестна";
+        return `${date} - ${escape(q.description) || "Без описания"} <!-- questify-history:${encodeURIComponent(q.id || "")}|${questXp(q)}|${encodeURIComponent(q.completedAt || "")} -->`;
+      }).join("\n")}`).join("\n\n") : "Пока нет выполненных квестов.";
+      return body;
+    }
+    const list = (title, achieved) => {
+      const entries = this.data.achievements.filter(a => a.achieved === achieved);
+      return `## ${title}\n\n` + (entries.length ? entries.map(a => `### ${escape(a.icon || "🏆")} ${escape(a.title)} <!-- questify-achievement:${encodeURIComponent(a.id || "")} -->\n\n${escape(a.description) || "Без описания"}`).join("\n\n") : "Нет достижений.");
+    };
+    return `# Достижения\n\nИгрок: ${escape(this.data.username)}  \nУровень: ${levelInfo(this.data.totalXp).level}  \nВсего XP: ${this.data.totalXp}\n\n${list("Полученные", true)}\n\n${list("Не полученные", false)}\n`;
+  }
+
+  async updateExistingSectionNotes() {
+    for (const section of ["История", "Достижения"]) {
+      const note = this.app.vault.getAbstractFileByPath(`Questify RPG/${section}.md`);
+      if (note) {
+        try {
+          const content = this.getSectionNoteContent(section);
+          if (await this.app.vault.read(note) !== content) await this.app.vault.modify(note, content);
+        } catch (error) {
+          console.error(`Questify-RPG: не удалось обновить заметку «${section}».`, error);
+          new Notice(`Не удалось обновить заметку «${section}».`);
+        }
+      }
+    }
+  }
+
+  async onSectionNoteModified(file) {
+    const section = file.path === "Questify RPG/История.md" ? "История"
+      : file.path === "Questify RPG/Достижения.md" ? "Достижения" : null;
+    if (!section) return;
+    try {
+      const content = await this.app.vault.read(file);
+      if (content === this.getSectionNoteContent(section)) return;
+      const changed = section === "История"
+        ? this.importHistoryNote(content)
+        : this.importAchievementsNote(content);
+      if (changed) {
+        await this.saveProgress();
+        this.refreshView();
+        new Notice(`Изменения из заметки «${section}» сохранены в Questify-RPG.`);
+      }
+    } catch (error) {
+      console.error(`Questify-RPG: ошибка чтения заметки «${section}».`, error);
+      new Notice(`Не удалось сохранить изменения из заметки «${section}».`);
+    }
+  }
+
+  importHistoryNote(content) {
+    const oldHistory = this.data.questHistory.slice();
+    const currentById = new Map(oldHistory.filter(q => q.id).map(q => [String(q.id), q]));
+    const currentByTitleDate = new Map(oldHistory.map(q => [`${q.title}|${q.completedAt ? new Date(q.completedAt).toLocaleDateString("ru-RU") : "Дата неизвестна"}`, q]));
+    const groups = [...content.matchAll(/^###\s+(.+?)(?::(?:\s*·.*)?)?\s*$/gm)];
+    const parsed = [];
+    for (let i = 0; i < groups.length; i++) {
+      const title = groups[i][1].trim().replace(/:\s*$/, "");
+      const start = groups[i].index + groups[i][0].length;
+      const end = i + 1 < groups.length ? groups[i + 1].index : content.length;
+      const block = content.slice(start, end);
+      for (const rawLine of block.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#") || line.startsWith("Игрок:") || line.startsWith("Уровень:") || line.startsWith("Всего XP:") || line.startsWith("Завершено квестов:")) continue;
+        const entryMatch = line.match(/^(?:[-*]\s*)?(\d{2}\.\d{2}\.\d{4}|Дата неизвестна)\s+-\s+(.*)$/);
+        if (!entryMatch) continue;
+        const meta = entryMatch[2].match(/<!--\s*questify-history:([^|>]*)\|(\d+)\|([^>]*)\s*-->/);
+        const description = entryMatch[2].replace(/\s*<!--\s*questify-history:[^>]*-->/, "").trim();
+        const dateText = entryMatch[1];
+        const date = dateText === "Дата неизвестна" ? null : (() => {
+          const [, dd, mm, yyyy] = dateText.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+          const previous = meta?.[3] ? decodeURIComponent(meta[3]) : null;
+          if (previous && new Date(previous).toLocaleDateString("ru-RU") === dateText) return previous;
+          return new Date(Number(yyyy), Number(mm) - 1, Number(dd), 12).toISOString();
+        })();
+        const id = meta?.[1] ? decodeURIComponent(meta[1]) : "";
+        const old = (id && currentById.get(id)) || currentByTitleDate.get(`${title}|${dateText}`);
+        parsed.push({
+          ...(old || {}), id: id || old?.id || makeId(), title, description,
+          completedAt: date || old?.completedAt || null,
+          createdAt: old?.createdAt || date || new Date().toISOString(),
+          rewardXp: meta ? Number(meta[2]) : (old ? questXp(old) : XP_REWARD),
+          completed: true, rewardClaimed: true
+        });
+      }
+    }
+    if (!parsed.length && oldHistory.length) return false;
+    const previousXp = oldHistory.reduce((sum, q) => sum + questXp(q), 0);
+    const nextXp = parsed.reduce((sum, q) => sum + questXp(q), 0);
+    this.data.totalXp = Math.max(0, this.data.totalXp + nextXp - previousXp);
+    this.data.questHistory = parsed;
+    this.data.completedTotal = parsed.length;
+    return true;
+  }
+
+  importAchievementsNote(content) {
+    const sectionMatches = [...content.matchAll(/^##\s+(Полученные|Не полученные)\s*$/gm)];
+    if (!sectionMatches.length) return false;
+    const old = this.data.achievements;
+    const byId = new Map(old.filter(a => a.id).map(a => [String(a.id), a]));
+    const byTitle = new Map(old.map(a => [a.title, a]));
+    const parsed = [];
+    for (let i = 0; i < sectionMatches.length; i++) {
+      const achieved = sectionMatches[i][1] === "Полученные";
+      const start = sectionMatches[i].index + sectionMatches[i][0].length;
+      const end = i + 1 < sectionMatches.length ? sectionMatches[i + 1].index : content.length;
+      const block = content.slice(start, end);
+      const entries = [...block.matchAll(/^###\s+(.+)\s*\n+([^#\n][^\n]*(?:\n(?!#)[^\n]*)*)?/gm)];
+      for (let j = 0; j < entries.length; j++) {
+        const heading = entries[j][1];
+        const idMatch = heading.match(/<!--\s*questify-achievement:([^>]*)-->/);
+        const clean = heading.replace(/\s*<!--\s*questify-achievement:[^>]*-->/, "").trim();
+        const split = clean.match(/^(\S+)\s+(.+)$/);
+        const icon = split?.[1] || "🏆";
+        const title = split?.[2] || clean;
+        const entryEnd = j + 1 < entries.length ? entries[j + 1].index : block.length;
+        let description = block.slice(entries[j].index + entries[j][0].length, entryEnd).trim();
+        description = description.replace(/^<!--\s*questify-achievement:[^>]*-->\s*/, "").trim();
+        if (!description || description === "Нет достижений.") description = "";
+        const id = idMatch?.[1] ? decodeURIComponent(idMatch[1]) : "";
+        const previous = (id && byId.get(id)) || byTitle.get(title);
+        parsed.push({ ...(previous || {}), id: id || previous?.id || makeId(), title, description, icon, achieved });
+      }
+    }
+    this.data.achievements = parsed;
+    return true;
+  }
+
+  async createSectionNote(section) {
+    const folder = "Questify RPG";
+    const path = `${folder}/${section}.md`;
+    const body = this.getSectionNoteContent(section);
+    if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder);
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file) await this.app.vault.modify(file, body);
+    else await this.app.vault.create(path, body);
+    const note = this.app.vault.getAbstractFileByPath(path);
+    if (note) await this.app.workspace.getLeaf(false).openFile(note);
+    new Notice(`Заметка обновлена: ${path}`);
   }
 };
+
+class QuestifySettingTab extends PluginSettingTab {
+  constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl("h2", { text: "Questify-RPG" });
+    new Setting(containerEl)
+      .setName("Группировка квестов")
+      .setDesc("Объединять выполненные квесты с одинаковым названием в истории.")
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.data.groupQuests !== false)
+        .onChange(async value => {
+          this.plugin.data.groupQuests = value;
+          await this.plugin.saveProgress();
+          this.plugin.refreshView();
+        }));
+  }
+}
 
 /* nosourcemap */
